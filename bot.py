@@ -43,6 +43,9 @@ TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8082384129"))
 DUMP_CHANNEL_ID = int(os.getenv("DUMP_CHANNEL_ID", "-1004221944434"))
 BACKUP_TAG = "#hanngmannbot_backup"
+INDEX_FILENAME = "all_bots_db_index.json"
+INDEX_TAG = "#all_bots_db_index"
+BOT_INDEX_KEY = "hanngmannbot"
 DATA_FILE = "hangman_data.json"
 IST = ZoneInfo("Asia/Kolkata")
 PROMO_FOOTER = '\n\n<i>Contact: <a href="https://t.me/souldumpp">Soul</a></i>'
@@ -153,8 +156,30 @@ def load_local_data():
             logging.error(f"Failed to load {DATA_FILE}: {e}")
     return False
 
+async def _download_json_by_file_id(bot, file_id):
+    tg_file = await bot.get_file(file_id)
+    raw_bytes = await tg_file.download_as_bytearray()
+    return json.loads(bytes(raw_bytes).decode("utf-8"))
+
+async def _read_pinned_index(bot):
+    """Reads the shared pinned all_bots_db_index.json from DUMP_CHANNEL_ID if present."""
+    chat = await bot.get_chat(DUMP_CHANNEL_ID)
+    pinned = chat.pinned_message
+    if pinned and pinned.document:
+        is_index = (pinned.document.file_name == INDEX_FILENAME) or (
+            INDEX_TAG in (pinned.caption or "")
+        )
+        if is_index:
+            try:
+                data = await _download_json_by_file_id(bot, pinned.document.file_id)
+                if isinstance(data, dict):
+                    return data, pinned
+            except Exception as e:
+                logging.warning(f"Failed to parse pinned {INDEX_FILENAME}: {e}")
+    return {}, pinned
+
 async def upload_cloud_backup(bot):
-    """Uploads a tagged JSON snapshot to the shared dump channel without touching other bots' messages."""
+    """Uploads hanngmannbot_backup.json and merges its pointer into the shared pinned index."""
     bot_data["backup_meta"]["seq"] = bot_data["backup_meta"].get("seq", 0) + 1
     seq = bot_data["backup_meta"]["seq"]
     save_local_data()
@@ -163,8 +188,9 @@ async def upload_cloud_backup(bot):
     bio = BytesIO(payload)
     bio.name = "hanngmannbot_backup.json"
 
+    now_str = ist_timestamp()
     caption = (
-        f"{BACKUP_TAG} | v{seq} | {ist_timestamp()} | "
+        f"{BACKUP_TAG} | v{seq} | {now_str} | "
         f"Users: {len(bot_data['users'])} | Groups: {len(bot_data['groups'])}"
     )
     msg = await bot.send_document(
@@ -174,6 +200,33 @@ async def upload_cloud_backup(bot):
     )
     bot_data["backup_meta"]["last_backup_msg_id"] = msg.message_id
     save_local_data()
+
+    # Merge into shared all_bots_db_index.json without touching other bots' entries
+    index_data, _ = await _read_pinned_index(bot)
+    index_data[BOT_INDEX_KEY] = {
+        "file_id": msg.document.file_id,
+        "msg_id": msg.message_id,
+        "version": seq,
+        "updated_at": now_str,
+    }
+    idx_bytes = json.dumps(index_data, ensure_ascii=False, indent=2).encode("utf-8")
+    idx_bio = BytesIO(idx_bytes)
+    idx_bio.name = INDEX_FILENAME
+
+    idx_msg = await bot.send_document(
+        chat_id=DUMP_CHANNEL_ID,
+        document=idx_bio,
+        caption=f"{INDEX_TAG}\nLast updated by @hanngmannbot at {now_str}",
+    )
+    try:
+        await bot.pin_chat_message(
+            chat_id=DUMP_CHANNEL_ID,
+            message_id=idx_msg.message_id,
+            disable_notification=True,
+        )
+    except Exception as e:
+        logging.warning(f"Failed to pin {INDEX_FILENAME}: {e}")
+
     return msg
 
 async def debounced_backup_job(context: ContextTypes.DEFAULT_TYPE):
@@ -193,12 +246,19 @@ def schedule_cloud_backup(job_queue):
 async def download_backup_from_message(bot, msg):
     if not msg or not msg.document:
         return None
-    tg_file = await bot.get_file(msg.document.file_id)
-    raw_bytes = await tg_file.download_as_bytearray()
-    return normalize_data_store(json.loads(bytes(raw_bytes).decode("utf-8")))
+    raw_json = await _download_json_by_file_id(bot, msg.document.file_id)
+    return normalize_data_store(raw_json)
+
+def _apply_restored_if_newer(restored):
+    global bot_data
+    local_seq = bot_data["backup_meta"].get("seq", 0)
+    remote_seq = restored["backup_meta"].get("seq", 0)
+    if remote_seq >= local_seq or not os.path.exists(DATA_FILE):
+        bot_data = restored
+        save_local_data()
 
 async def restore_from_dump_channel(bot, msg_id=None):
-    """Restores bot_data from a specific dump message ID or the pinned #hanngmannbot_backup message."""
+    """Restores bot_data from a specific msg_id, the shared pinned index, or legacy pinned backup."""
     global bot_data
     if msg_id is not None:
         fwd = await bot.forward_message(
@@ -217,16 +277,28 @@ async def restore_from_dump_channel(bot, msg_id=None):
             return True
         return False
 
-    chat = await bot.get_chat(DUMP_CHANNEL_ID)
-    pinned = chat.pinned_message
+    index_data, pinned = await _read_pinned_index(bot)
+    entry = index_data.get(BOT_INDEX_KEY)
+    if not entry and isinstance(index_data.get("bots"), dict):
+        entry = index_data["bots"].get(BOT_INDEX_KEY)
+
+    if isinstance(entry, dict):
+        file_id = entry.get("file_id")
+        remote_msg_id = entry.get("msg_id") or entry.get("message_id")
+        if file_id:
+            try:
+                restored = normalize_data_store(await _download_json_by_file_id(bot, file_id))
+                _apply_restored_if_newer(restored)
+                return True
+            except Exception as e:
+                logging.warning(f"Failed to restore via file_id from {INDEX_FILENAME}: {e}")
+        if remote_msg_id:
+            return await restore_from_dump_channel(bot, msg_id=remote_msg_id)
+
     if pinned and pinned.document and BACKUP_TAG in (pinned.caption or ""):
         restored = await download_backup_from_message(bot, pinned)
         if restored:
-            local_seq = bot_data["backup_meta"].get("seq", 0)
-            remote_seq = restored["backup_meta"].get("seq", 0)
-            if remote_seq >= local_seq or not os.path.exists(DATA_FILE):
-                bot_data = restored
-                save_local_data()
+            _apply_restored_if_newer(restored)
             return True
 
     last_id = bot_data["backup_meta"].get("last_backup_msg_id")

@@ -1,15 +1,25 @@
 import os
+import uuid
+import asyncio
 import random
 import logging
 import threading
+from collections import deque
 import requests
 from flask import Flask
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     CallbackQueryHandler,
+    InlineQueryHandler,
     ContextTypes,
 )
 
@@ -37,8 +47,13 @@ def run_flask():
 
 threading.Thread(target=run_flask, daemon=True).start()
 
-# Active game state storage: {chat_id: game_dict}
+# Active game state storage: {"chat:<chat_id>" or "inline:<inline_message_id>": game_dict}
 active_games = {}
+
+# Pre-fetched word pool for fast, non-blocking inline & command starts
+POOL_TARGET_SIZE = 5
+WORD_POOL = deque(maxlen=10)
+_refilling_pool = False
 
 # Fallback word bank with definitions and synonyms
 BACKUP_WORDS = [
@@ -100,6 +115,32 @@ def fetch_random_word(min_length=6, max_length=10):
 
     return random.choice(BACKUP_WORDS)
 
+async def refill_word_pool():
+    """Asynchronously tops up WORD_POOL without blocking the event loop."""
+    global _refilling_pool
+    if _refilling_pool:
+        return
+    _refilling_pool = True
+    try:
+        while len(WORD_POOL) < POOL_TARGET_SIZE:
+            word_tuple = await asyncio.to_thread(fetch_random_word, 6, 10)
+            WORD_POOL.append(word_tuple)
+    except Exception as e:
+        logging.error(f"Failed to refill word pool: {e}")
+    finally:
+        _refilling_pool = False
+
+async def get_word_from_pool():
+    """Returns a (word, definition, synonyms) tuple immediately if pooled, else fetches off-thread."""
+    if WORD_POOL:
+        word_tuple = WORD_POOL.popleft()
+        asyncio.create_task(refill_word_pool())
+        return word_tuple
+
+    word_tuple = await asyncio.to_thread(fetch_random_word, 6, 10)
+    asyncio.create_task(refill_word_pool())
+    return word_tuple
+
 def format_word_details(definition, synonyms):
     """Helper to format definition and synonyms block cleanly."""
     details = ""
@@ -110,7 +151,7 @@ def format_word_details(definition, synonyms):
         details += f"\n🔗 <b>Synonyms:</b> {syn_str}"
     return details
 
-def get_keyboard(guessed_letters):
+def get_keyboard(guessed_letters, prefix="guess_"):
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     keyboard = []
     row = []
@@ -118,7 +159,7 @@ def get_keyboard(guessed_letters):
         if letter in guessed_letters:
             row.append(InlineKeyboardButton(" ", callback_data="ignore"))
         else:
-            row.append(InlineKeyboardButton(letter, callback_data=f"guess_{letter}"))
+            row.append(InlineKeyboardButton(letter, callback_data=f"{prefix}{letter}"))
         if len(row) == 7:
             keyboard.append(row)
             row = []
@@ -133,66 +174,97 @@ def render_word(word, guessed_letters):
 # Auto-Expiration System (10-Min Inactivity Timeout)
 # -------------------------------------------------------------------
 async def send_timeout_warning(context: ContextTypes.DEFAULT_TYPE):
-    chat_id = context.job.chat_id
-    if chat_id in active_games:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="⏳ Game will end in 2 minutes due to inactivity!",
-            parse_mode="HTML"
-        )
+    game_key = context.job.data
+    if game_key in active_games:
+        chat_id = active_games[game_key].get("chat_id")
+        if chat_id is not None:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⏳ Game will end in 2 minutes due to inactivity!",
+                parse_mode="HTML"
+            )
 
 async def expire_game(context: ContextTypes.DEFAULT_TYPE):
-    chat_id = context.job.chat_id
-    if chat_id in active_games:
-        word = active_games[chat_id]["word"]
-        definition = active_games[chat_id]["definition"]
-        synonyms = active_games[chat_id]["synonyms"]
-        del active_games[chat_id]
+    game_key = context.job.data
+    if game_key not in active_games:
+        return
 
-        info_block = format_word_details(definition, synonyms)
+    game = active_games.pop(game_key)
+    info_block = format_word_details(game["definition"], game["synonyms"])
+
+    if game.get("is_inline"):
+        try:
+            await context.bot.edit_message_text(
+                inline_message_id=game["inline_message_id"],
+                text=f"⏳ Time's up! The word was <b>{game['word']}</b>.{info_block}\n\nType @hanngmannbot to play again.",
+                reply_markup=None,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logging.debug(f"Could not edit expired inline message {game['inline_message_id']}: {e}")
+    else:
         await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"⏳ Time's up! The word was <b>{word}</b>.{info_block}\n\nUse /hangman to play again.",
+            chat_id=game["chat_id"],
+            text=f"⏳ Time's up! The word was <b>{game['word']}</b>.{info_block}\n\nUse /hangman to play again.",
             parse_mode="HTML"
         )
 
-def reset_game_timer(job_queue, chat_id):
-    clear_game_timer(job_queue, chat_id)
+def reset_game_timer(job_queue, game_key, chat_id=None):
+    clear_game_timer(job_queue, game_key)
 
-    job_queue.run_once(
-        send_timeout_warning,
-        when=480,
-        chat_id=chat_id,
-        name=f"warn_{chat_id}"
-    )
+    if chat_id is not None:
+        job_queue.run_once(
+            send_timeout_warning,
+            when=480,
+            chat_id=chat_id,
+            data=game_key,
+            name=f"warn_{game_key}"
+        )
     job_queue.run_once(
         expire_game,
         when=600,
         chat_id=chat_id,
-        name=f"expire_{chat_id}"
+        data=game_key,
+        name=f"expire_{game_key}"
     )
 
-def clear_game_timer(job_queue, chat_id):
-    for job_name in [f"warn_{chat_id}", f"expire_{chat_id}"]:
+def clear_game_timer(job_queue, game_key):
+    for job_name in [f"warn_{game_key}", f"expire_{game_key}"]:
         current_jobs = job_queue.get_jobs_by_name(job_name)
         for job in current_jobs:
             job.schedule_removal()
 
 # -------------------------------------------------------------------
-# Command & Callback Handlers
+# Command, Inline & Callback Handlers
 # -------------------------------------------------------------------
+async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    result = InlineQueryResultArticle(
+        id=str(uuid.uuid4()),
+        title="🎮 Play Hangman",
+        description="Start a new Hangman game in this chat",
+        input_message_content=InputTextMessageContent(
+            "🔤 <b>Hangman</b>\n\nTap any letter below to start!\n\n❤️ 7 lives left",
+            parse_mode="HTML",
+        ),
+        reply_markup=get_keyboard(set(), prefix="start_"),
+    )
+    await update.inline_query.answer([result], cache_time=0, is_personal=True)
+
 async def start_hangman(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    game_key = f"chat:{chat_id}"
 
-    if chat_id in active_games:
+    if game_key in active_games:
         await update.message.reply_text(
             "A game is already in progress! Use /endhangman to stop it first."
         )
         return
 
-    word, definition, synonyms = fetch_random_word(min_length=6, max_length=10)
+    word, definition, synonyms = await get_word_from_pool()
 
-    active_games[chat_id] = {
+    active_games[game_key] = {
+        "is_inline": False,
+        "chat_id": chat_id,
         "word": word,
         "definition": definition,
         "synonyms": synonyms,
@@ -201,32 +273,33 @@ async def start_hangman(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "lives": 7,
     }
 
-    reset_game_timer(context.job_queue, chat_id)
+    reset_game_timer(context.job_queue, game_key, chat_id=chat_id)
 
-    game = active_games[chat_id]
+    game = active_games[game_key]
     display = render_word(game["word"], game["guessed"])
 
     text = f"🔤 <b>Hangman</b>\n\n<code>{display}</code>\n\n❤️ {game['lives']} lives left"
     msg = await update.message.reply_text(
         text, reply_markup=get_keyboard(game["guessed"]), parse_mode="HTML"
     )
-    active_games[chat_id]["message_id"] = msg.message_id
+    active_games[game_key]["message_id"] = msg.message_id
 
 async def end_hangman(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    game_key = f"chat:{chat_id}"
     user = update.effective_user
 
-    if chat_id not in active_games:
+    if game_key not in active_games:
         await update.message.reply_text("No game is currently in progress.")
         return
 
-    word = active_games[chat_id]["word"]
-    definition = active_games[chat_id]["definition"]
-    synonyms = active_games[chat_id]["synonyms"]
-    last_msg_id = active_games[chat_id].get("message_id")
+    word = active_games[game_key]["word"]
+    definition = active_games[game_key]["definition"]
+    synonyms = active_games[game_key]["synonyms"]
+    last_msg_id = active_games[game_key].get("message_id")
     
-    clear_game_timer(context.job_queue, chat_id)
-    del active_games[chat_id]
+    clear_game_timer(context.job_queue, game_key)
+    del active_games[game_key]
 
     if last_msg_id:
         try:
@@ -247,11 +320,32 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    chat_id = query.message.chat_id
+    is_inline = query.inline_message_id is not None
+    chat_id = None if is_inline else query.message.chat_id
+    game_key = f"inline:{query.inline_message_id}" if is_inline else f"chat:{chat_id}"
     user = query.from_user
 
-    if chat_id not in active_games:
-        await query.answer("⚠️ No active game. Use /hangman to start a new one!", show_alert=True)
+    if query.data.startswith("start_") and is_inline:
+        if game_key not in active_games:
+            word, definition, synonyms = await get_word_from_pool()
+            if game_key not in active_games:
+                active_games[game_key] = {
+                    "is_inline": True,
+                    "inline_message_id": query.inline_message_id,
+                    "word": word,
+                    "definition": definition,
+                    "synonyms": synonyms,
+                    "guessed": set(),
+                    "wrong": [],
+                    "lives": 7,
+                }
+    elif game_key not in active_games:
+        alert_text = (
+            "⚠️ This game has expired or ended. Type @hanngmannbot to start a new one!"
+            if is_inline
+            else "⚠️ No active game. Use /hangman to start a new one!"
+        )
+        await query.answer(alert_text, show_alert=True)
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -259,10 +353,10 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await query.answer()
-    reset_game_timer(context.job_queue, chat_id)
+    reset_game_timer(context.job_queue, game_key, chat_id=chat_id)
 
-    game = active_games[chat_id]
-    letter = query.data.split("_")[1]
+    game = active_games[game_key]
+    letter = query.data.split("_", 1)[1]
 
     if letter in game["guessed"] or letter in game["wrong"]:
         return
@@ -275,18 +369,19 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     word_display = render_word(game["word"], game["guessed"])
     wrong_str = " ".join(game["wrong"]) if game["wrong"] else "None"
+    rematch_prompt = "Type @hanngmannbot for a rematch" if is_inline else "/hangman for a rematch"
 
     # Win Condition
     if set(game["word"]).issubset(game["guessed"]):
-        clear_game_timer(context.job_queue, chat_id)
+        clear_game_timer(context.job_queue, game_key)
         word = game["word"]
         definition = game["definition"]
         synonyms = game["synonyms"]
-        del active_games[chat_id]
+        del active_games[game_key]
         
         info_block = format_word_details(definition, synonyms)
         await query.edit_message_text(
-            f"🎯 <b>{user.first_name}</b> solved it — the word was <b>{word}</b>!{info_block}\n\n/hangman for a rematch",
+            f"🎯 <b>{user.first_name}</b> solved it — the word was <b>{word}</b>!{info_block}\n\n{rematch_prompt}",
             reply_markup=None,
             parse_mode="HTML"
         )
@@ -294,15 +389,15 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Loss Condition
     if game["lives"] <= 0:
-        clear_game_timer(context.job_queue, chat_id)
+        clear_game_timer(context.job_queue, game_key)
         target_word = game["word"]
         definition = game["definition"]
         synonyms = game["synonyms"]
-        del active_games[chat_id]
+        del active_games[game_key]
         
         info_block = format_word_details(definition, synonyms)
         await query.edit_message_text(
-            f"💀 Out of lives! The word was <b>{target_word}</b>.{info_block}\n\n/hangman for a rematch",
+            f"💀 Out of lives! The word was <b>{target_word}</b>.{info_block}\n\n{rematch_prompt}",
             reply_markup=None,
             parse_mode="HTML"
         )
@@ -321,15 +416,19 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # -------------------------------------------------------------------
 # Main Execution
 # -------------------------------------------------------------------
+async def post_init(application):
+    asyncio.create_task(refill_word_pool())
+
 if __name__ == "__main__":
     if not TOKEN:
         raise ValueError("BOT_TOKEN is missing! Please check your .env file.")
 
-    app = ApplicationBuilder().token(TOKEN).build()
+    app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("hangman", start_hangman))
     app.add_handler(CommandHandler("endhangman", end_hangman))
-    app.add_handler(CallbackQueryHandler(handle_guess, pattern="^guess_"))
+    app.add_handler(InlineQueryHandler(inline_query_handler))
+    app.add_handler(CallbackQueryHandler(handle_guess, pattern="^(guess_|start_|ignore)"))
 
     print("Bot is up and running...")
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)

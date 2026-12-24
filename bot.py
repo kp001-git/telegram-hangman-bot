@@ -19,6 +19,7 @@ from telegram import (
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
     InputTextMessageContent,
+    LinkPreviewOptions,
 )
 from telegram.error import Forbidden, BadRequest
 from telegram.ext import (
@@ -44,7 +45,8 @@ DUMP_CHANNEL_ID = int(os.getenv("DUMP_CHANNEL_ID", "-1004221944434"))
 BACKUP_TAG = "#hanngmannbot_backup"
 DATA_FILE = "hangman_data.json"
 IST = ZoneInfo("Asia/Kolkata")
-PROMO_FOOTER = "\n\n<i>Updates: @souldumpp</i>"
+PROMO_FOOTER = '\n\n<i>Contact: <a href="https://t.me/souldumpp">Soul</a></i>'
+NO_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 # Dummy Flask server for Render free web service uptime
 flask_app = Flask(__name__)
@@ -345,7 +347,7 @@ def build_leaderboard_view(chat_id, chat_title, is_private, scope="chat", timefr
 
     ranked = sorted(
         bucket.values(),
-        key=lambda x: (x.get("pts", 0), x.get("words", 0)),
+        key=lambda x: (x.get("pts", 0), x.get("wins", x.get("words", 0))),
         reverse=True,
     )[:10]
 
@@ -358,8 +360,9 @@ def build_leaderboard_view(chat_id, chat_title, is_private, scope="chat", timefr
             prefix = medals.get(idx, f"{idx}.")
             pname = html.escape(item.get("name", "Unknown"))
             pts = item.get("pts", 0)
-            words = item.get("words", 0)
-            lines.append(f"{prefix} {pname}: {pts} pts ({words} words)")
+            wins = item.get("wins", item.get("words", 0))
+            win_label = "win" if wins == 1 else "wins"
+            lines.append(f"{prefix} {pname}: {pts} pts ({wins} {win_label})")
 
     text = "\n".join(lines) + PROMO_FOOTER
 
@@ -567,6 +570,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{PROMO_FOOTER}",
         reply_markup=keyboard,
         parse_mode="HTML",
+        link_preview_options=NO_LINK_PREVIEW,
     )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -577,9 +581,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /endhangman — End the active game and reveal the word\n"
         "• /leaderboard — View Today / Week / All-Time leaderboards\n"
         "• Inline Mode — Type <code>@hanngmannbot</code> in any chat\n\n"
-        "🏆 Solve a word to earn <b>+10 pts</b>!"
+        "🏆 Solve a word to earn <b>3 pts × lives left</b> (up to <b>21 pts</b>)!"
         f"{PROMO_FOOTER}",
         parse_mode="HTML",
+        link_preview_options=NO_LINK_PREVIEW,
     )
 
 async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -675,7 +680,9 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     is_private = chat.type == "private"
     default_scope = "global" if is_private else "chat"
     text, markup = build_leaderboard_view(chat.id, chat.title, is_private, scope=default_scope, timeframe="all")
-    await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
+    await update.message.reply_text(
+        text, reply_markup=markup, parse_mode="HTML", link_preview_options=NO_LINK_PREVIEW
+    )
 
 async def handle_leaderboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -699,7 +706,9 @@ async def handle_leaderboard_callback(update: Update, context: ContextTypes.DEFA
     is_private = chat.type == "private"
     text, markup = build_leaderboard_view(chat.id, chat.title, is_private, scope=scope, timeframe=timeframe)
     try:
-        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        await query.edit_message_text(
+            text, reply_markup=markup, parse_mode="HTML", link_preview_options=NO_LINK_PREVIEW
+        )
     except BadRequest as e:
         if "Message is not modified" not in str(e):
             raise
@@ -771,16 +780,18 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
         definition = game["definition"]
         synonyms = game["synonyms"]
         chat_title = game.get("chat_title")
+        points_earned = max(1, game["lives"]) * 3
         del active_games[game_key]
 
-        record_win_score(user, chat_id=chat_id, chat_title=chat_title, job_queue=context.job_queue, pts=10)
+        record_win_score(user, chat_id=chat_id, chat_title=chat_title, job_queue=context.job_queue, pts=points_earned)
         record_interaction(user, chat_obj, f"game_win ({word})", context.job_queue, is_inline=is_inline)
 
         info_block = format_word_details(definition, synonyms)
         await query.edit_message_text(
             f"🎯 <b>{html.escape(user.first_name)}</b> solved it — the word was <b>{word}</b>!{info_block}{PROMO_FOOTER}",
             reply_markup=None,
-            parse_mode="HTML"
+            parse_mode="HTML",
+            link_preview_options=NO_LINK_PREVIEW,
         )
         return
 
@@ -798,7 +809,8 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             f"💀 Out of lives! The word was <b>{target_word}</b>.{info_block}{PROMO_FOOTER}",
             reply_markup=None,
-            parse_mode="HTML"
+            parse_mode="HTML",
+            link_preview_options=NO_LINK_PREVIEW,
         )
         return
 
@@ -894,8 +906,8 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     logs_block = "\n".join(log_lines) if log_lines else "No logs recorded yet."
     text = (
         f"📊 <b>Bot Stats</b> ({ist_timestamp()})\n\n"
-        f"👤 Users: <b>{total_users}</b>\n"
-        f"👥 Groups: <b>{total_groups}</b>\n"
+        f"👥 Total Groups: <b>{total_groups}</b>\n"
+        f"👤 Total DMs/Users: <b>{total_users}</b>\n"
         f"🧩 Total Words Solved: <b>{total_words}</b>\n"
         f"📅 Today (IST): <b>{today_words}</b> solved | <b>{today_events}</b> events\n\n"
         f"📝 <b>Recent Activity (Latest {len(recent_logs)}):</b>\n{logs_block}"
@@ -920,8 +932,12 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         msg = await upload_cloud_backup(context.bot)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("📥 Get hanngmannbot_backup.json", callback_data="admin_get_json")]])
         await update.message.reply_text(
-            f"✅ Backup uploaded to dump channel (msg ID: <code>{msg.message_id}</code>, seq: v{bot_data['backup_meta']['seq']}).",
+            f"✅ Backup uploaded to dump channel.\n"
+            f"• Version: <b>v{bot_data['backup_meta']['seq']}</b> (msg ID: <code>{msg.message_id}</code>)\n"
+            f"• Users: <b>{len(bot_data['users'])}</b> | Groups: <b>{len(bot_data['groups'])}</b> | Logs: <b>{len(bot_data['logs'])}</b>",
+            reply_markup=kb,
             parse_mode="HTML",
         )
     except Exception as e:

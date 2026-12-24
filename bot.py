@@ -369,7 +369,6 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     word_display = render_word(game["word"], game["guessed"])
     wrong_str = " ".join(game["wrong"]) if game["wrong"] else "None"
-    rematch_prompt = "Type @hanngmannbot for a rematch" if is_inline else "/hangman for a rematch"
 
     # Win Condition
     if set(game["word"]).issubset(game["guessed"]):
@@ -381,7 +380,7 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         info_block = format_word_details(definition, synonyms)
         await query.edit_message_text(
-            f"🎯 <b>{user.first_name}</b> solved it — the word was <b>{word}</b>!{info_block}\n\n{rematch_prompt}",
+            f"🎯 <b>{user.first_name}</b> solved it — the word was <b>{word}</b>!{info_block}",
             reply_markup=None,
             parse_mode="HTML"
         )
@@ -397,7 +396,7 @@ async def handle_guess(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         info_block = format_word_details(definition, synonyms)
         await query.edit_message_text(
-            f"💀 Out of lives! The word was <b>{target_word}</b>.{info_block}\n\n{rematch_prompt}",
+            f"💀 Out of lives! The word was <b>{target_word}</b>.{info_block}",
             reply_markup=None,
             parse_mode="HTML"
         )
